@@ -2437,7 +2437,7 @@ class ShadowBrowser(Gtk.Application):
     def on_about(self, button):
         about = Gtk.AboutDialog(transient_for=self.window)
         about.set_program_name("Shadow Browser")
-        about.set_version("2.1")
+        about.set_version("3")
         about.set_copyright(" 2025 ShadowyFigure")
         about.set_comments("A privacy-focused web browser")
         about.set_website("https://github.com/shadowyfigure/shadow-browser-")
