@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import tempfile
 from urllib.parse import parse_qs, unquote
 
 from url_policy import safe_filename
@@ -15,19 +16,58 @@ def safe_widget_append(container, widget):
             widget.unparent()
         container.append(widget)
         return True
-    except (AttributeError, TypeError):
+    except Exception:
+        log.debug("Widget append failed", exc_info=True)
         return False
 
+
+def atomic_write_file(filename, write, prefix=".tmp_", suffix="", mode=None):
+    """Atomically replace ``filename`` with content from ``write``.
+
+    ``write`` is a callable receiving a text-mode file object backed by a
+    temp file in the same directory; the file is fsynced and
+    ``os.replace``d into place so readers never see a partial write.
+    """
+    dirname = os.path.dirname(filename) or "."
+    fd, tmp_path = tempfile.mkstemp(dir=dirname, prefix=prefix, suffix=suffix)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            write(f)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, filename)
+        try:
+            dir_fd = os.open(
+                dirname, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            )
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+# Extensions that should trigger a download instead of in-browser rendering.
+# Web-renderable types (html, css, js, json, txt, images, audio/video) are
+# intentionally excluded so links to them navigate normally.
 DOWNLOAD_EXTENSIONS = [
-    ".3gp", ".7z", ".aac", ".apk", ".appimage", ".avi", ".bat", ".bin", ".bmp",
-    ".bz2", ".c", ".cmd", ".cpp", ".cs", ".deb", ".dmg", ".dll", ".doc", ".docx",
-    ".eot", ".exe", ".flac", ".flv", ".gif", ".gz", ".h", ".ico", ".img", ".iso",
-    ".jar", ".java", ".jpeg", ".jpg", ".js", ".lua", ".lz", ".lzma", ".m4a", ".mkv",
-    ".mov", ".mp3", ".mp4", ".mpg", ".mpeg", ".msi", ".odp", ".ods", ".odt", ".ogg",
-    ".otf", ".pdf", ".pkg", ".pl", ".png", ".pps", ".ppt", ".pptx", ".ps1",
-    ".py", ".rar", ".rb", ".rpm", ".rtf", ".run", ".sh", ".so", ".svg", ".tar",
-    ".tar.bz2", ".tar.gz", ".tbz2", ".tgz", ".tiff", ".ttf", ".txt", ".vhd", ".vmdk",
-    ".wav", ".webm", ".webp", ".wma", ".woff", ".woff2", ".wmv", ".xls", ".xlsx", ".zip"
+    ".7z", ".aac", ".apk", ".appimage", ".bat", ".bin", ".bz2", ".c", ".cmd",
+    ".cpp", ".cs", ".deb", ".dll", ".dmg", ".doc", ".docx",
+    ".eot", ".exe", ".gz", ".h", ".img", ".iso",
+    ".jar", ".java", ".lua", ".lz", ".lzma",
+    ".msi", ".odp", ".ods", ".odt",
+    ".otf", ".pdf", ".pkg", ".pl", ".pps", ".ppt", ".pptx", ".ps1",
+    ".py", ".rar", ".rb", ".rpm", ".rtf", ".run", ".sh", ".so",
+    ".tar", ".tar.bz2", ".tar.gz", ".tbz2", ".tgz", ".tiff",
+    ".ttf", ".vhd", ".vmdk", ".woff", ".woff2", ".xls", ".xlsx", ".zip"
 ]
 
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".shadowbrowser")
@@ -42,19 +82,42 @@ FILTER_STORE_DIR = os.path.join(DATA_DIR, "filter-store")
 CONTENT_BLOCKER_FILE = os.path.join(DATA_DIR, "content-blocker.json")
 CONTENT_BLOCKER_ID = "shadowblocker"
 MAX_FILTER_RULES = 150000
-BROWSER_USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
-    "Gecko/20100101 Firefox/128.0"
-)
-HISTORY_LIMIT = 100
-GST_AVAILABLE = True
 log = logging.getLogger(__name__)
 if not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s:%(name)s:%(message)s")
+_FALLBACK_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
+    "Gecko/20100101 Firefox/128.0"
+)
+
+
+def _detect_user_agent():
+    override = os.environ.get("SHADOW_BROWSER_USER_AGENT")
+    if override:
+        return override
+    try:
+        import gi
+        gi.require_version("WebKit", "6.0")
+        from gi.repository import WebKit
+        settings = WebKit.Settings()
+        ua = settings.get_user_agent()
+        if ua:
+            return ua
+    except Exception:
+        log.debug("Could not detect WebKit user agent", exc_info=True)
+    return _FALLBACK_USER_AGENT
+
+
+BROWSER_USER_AGENT = _detect_user_agent()
+HISTORY_LIMIT = 100
 
 
 def _migrate_legacy_data_files():
     os.makedirs(DATA_DIR, exist_ok=True)
+    try:
+        os.chmod(DATA_DIR, 0o700)
+    except OSError:
+        pass
     legacy_names = [
         "bookmarks.json",
         "history.json",
@@ -63,7 +126,8 @@ def _migrate_legacy_data_files():
         "easylist_cache.txt",
         "easylist_parsed.json",
     ]
-    search_dirs = [os.getcwd(), os.path.dirname(os.path.abspath(__file__))]
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    search_dirs = [script_dir]
     for legacy_name in legacy_names:
         dest = os.path.join(DATA_DIR, legacy_name)
         if os.path.exists(dest):
@@ -135,11 +199,9 @@ def _get_filename_from_download_url(parsed_url):
     path = unquote(parsed_url.path)
     filename = os.path.basename(path)
     if not filename and parsed_url.path.endswith('/'):
-        filename = (
-            parsed_url.netloc.split('.')[-2]
-            if '.' in parsed_url.netloc
-            else 'file'
-        )
+        hostname = parsed_url.hostname or ""
+        labels = [label for label in hostname.split('.') if label]
+        filename = labels[-2] if len(labels) >= 2 else 'file'
     query = parse_qs(parsed_url.query)
     if 'download' in query:
         dl_param = query['download'][0]
